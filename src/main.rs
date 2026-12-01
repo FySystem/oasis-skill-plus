@@ -105,10 +105,12 @@ fn format_duration(duration_ms: u128) -> String {
         }
         return format!("{:.1}秒", tenths as f64 / 10.0);
     }
-    let hours = tenths / 36_000;
-    let remaining = tenths % 36_000;
-    let minutes = remaining / 600;
-    let seconds = remaining % 600;
+
+    let total_seconds = duration_ms.saturating_add(500) / 1_000;
+    let hours = total_seconds / 3_600;
+    let remaining = total_seconds % 3_600;
+    let minutes = remaining / 60;
+    let seconds = remaining % 60;
     let mut parts = Vec::new();
     if hours > 0 {
         parts.push(format!("{hours}小时"));
@@ -117,7 +119,7 @@ fn format_duration(duration_ms: u128) -> String {
         parts.push(format!("{minutes}分"));
     }
     if seconds > 0 || parts.is_empty() {
-        parts.push(format_duration(seconds * 100));
+        parts.push(format!("{seconds}秒"));
     }
     parts.join(" ")
 }
@@ -325,9 +327,10 @@ mod tests {
     }
 
     #[test]
-    fn duration_matches_the_legacy_rounding() {
+    fn duration_uses_decimal_seconds_only_for_short_durations() {
         assert_eq!(format_duration(1_250), "1.3秒");
         assert_eq!(format_duration(60_000), "1分");
         assert_eq!(format_duration(61_000), "1分 1秒");
+        assert_eq!(format_duration(67_400), "1分 7秒");
     }
 }
