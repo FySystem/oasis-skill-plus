@@ -171,10 +171,12 @@ pub fn rewrite_official_wiki_links(
     output_path: &str,
     article_paths: &HashMap<String, String>,
 ) -> String {
-    let re = Regex::new(r"https?://developer\.gp\.qq\.com/wikieditor/?(?:\?[^#)\s]*)?#/catalog/(\d+)(?:\?([^)\s#]+))?").unwrap();
+    let re = Regex::new(r"https?://developer\.gp\.qq\.com/(?:wikieditor/?(?:\?[^#)\s]*)?#/catalog/(\d+)(?:\?([^\s#)]+))?|oasiswikiweb/?#/index\?path_hash=([^&#)\s]+))").unwrap();
     re.replace_all(body.as_ref(), |caps: &regex::Captures| {
-        let id = caps.get(1).unwrap().as_str();
-        let Some(target) = article_paths.get(id) else {
+        let raw_id = caps.get(1).or_else(|| caps.get(3)).unwrap().as_str();
+        let id = urlencoding::decode(raw_id)
+            .map_or_else(|_| raw_id.to_owned(), |value| value.into_owned());
+        let Some(target) = article_paths.get(&id) else {
             return caps.get(0).unwrap().as_str().to_owned();
         };
         let mut href = relative_markdown_path(output_path, target);
@@ -265,7 +267,7 @@ mod tests {
     }
     #[test]
     fn links_and_images() {
-        let body = "查看 [属性绑定](https://developer.gp.qq.com/wikieditor/#/catalog/20108)\n![图](https://example.com/a%20(2).png)";
+        let body = "查看 [属性绑定](https://developer.gp.qq.com/oasiswikiweb/#/index?path_hash=20108)\n![图](https://example.com/a%20(2).png)";
         let mut articles = HashMap::new();
         articles.insert("20108".into(), "docs/wiki/x/20108_属性.md".into());
         let mut images = HashMap::new();

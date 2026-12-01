@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const API_BASE_URL: &str = "https://developer.gp.qq.com/api";
-pub const WIKI_BASE_URL: &str = "https://developer.gp.qq.com/wikieditor/#/catalog";
+pub const API_BASE_URL: &str = "https://developer.gp.qq.com/oasisapiweb/#/?path_hash=";
+pub const WIKI_BASE_URL: &str = "https://developer.gp.qq.com/oasiswikiweb/#/index?path_hash=";
 
 /// A row whose keys are the TSV header names.
 pub type TsvRow = BTreeMap<String, String>;
@@ -95,6 +95,8 @@ pub struct ApiSymbolRecord {
     pub name: String,
     #[serde(default, rename = "bucketPath", alias = "bucket_path")]
     pub bucket_path: Vec<String>,
+    #[serde(default, rename = "pathHash", alias = "path_hash")]
+    pub path_hash: String,
     #[serde(rename = "sourcePath", alias = "source_path")]
     pub source_path: String,
     #[serde(rename = "outputPath", alias = "output_path")]
@@ -160,7 +162,7 @@ pub fn build_wiki_article_index_rows(articles: &[WikiArticleRecord]) -> Vec<Wiki
             id: article.id.clone(),
             title: article.title.clone(),
             wiki_path: article.tree_path.join(" / "),
-            url: format!("{WIKI_BASE_URL}/{}", article.id),
+            url: format!("{WIKI_BASE_URL}{}", article.id),
             file: article.output_path.clone(),
         })
         .collect()
@@ -180,7 +182,7 @@ pub fn build_api_symbol_index_rows(records: &[ApiSymbolRecord]) -> Vec<ApiSymbol
                 name: record.name.clone(),
                 symbol_path: path,
                 source_json_path: record.source_path.clone(),
-                source_json_url: format!("{API_BASE_URL}/{}", record.source_path),
+                source_json_url: format!("{API_BASE_URL}{}", record.path_hash),
                 markdown_file: record.output_path.clone(),
                 description: record.description.clone(),
             }
@@ -246,21 +248,22 @@ mod tests {
         assert_eq!(wiki[0].wiki_path, "Guide / Start");
         assert_eq!(
             wiki[0].url,
-            "https://developer.gp.qq.com/wikieditor/#/catalog/7"
+            "https://developer.gp.qq.com/oasiswikiweb/#/index?path_hash=7"
         );
 
         let api = build_api_symbol_index_rows(&[ApiSymbolRecord {
             family: "class".into(),
             name: "Actor".into(),
             bucket_path: vec!["Engine".into()],
-            source_path: "class/Actor.json".into(),
+            path_hash: "class/Actor.json".into(),
+            source_path: "class/Actor.md".into(),
             output_path: "docs/api/class/Actor.md".into(),
             description: "base".into(),
         }]);
         assert_eq!(api[0].symbol_path, "Engine / Actor");
         assert_eq!(
             api[0].source_json_url,
-            "https://developer.gp.qq.com/api/class/Actor.json"
+            "https://developer.gp.qq.com/oasisapiweb/#/?path_hash=class/Actor.json"
         );
     }
 }

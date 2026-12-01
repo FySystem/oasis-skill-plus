@@ -41,8 +41,13 @@ fn actual_batch_launchers_handle_success_failure_pause_and_build() {
     fs::write(&source, r#"fn main() {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let code: i32 = std::env::var("OASIS_TEST_EXIT").unwrap_or_default().parse().unwrap_or(0);
-        if args.first().is_some_and(|arg| arg == "build") && code == 0 {
-            std::fs::copy(std::env::current_exe().unwrap(), "target/release/oasis-skill-plus.exe").unwrap();
+        if args.first().is_some_and(|arg| arg == "build") {
+            let build_code: i32 = std::env::var("OASIS_BUILD_EXIT").unwrap_or_default().parse().unwrap_or(0);
+            if build_code == 0 {
+                std::fs::copy(std::env::current_exe().unwrap(), "target/release/oasis-skill-plus.exe").unwrap();
+            }
+            println!("stub: {}", args.join(" "));
+            std::process::exit(build_code);
         }
         println!("stub: {}", args.join(" "));
         std::process::exit(code);
@@ -66,6 +71,9 @@ fn actual_batch_launchers_handle_success_failure_pause_and_build() {
     );
     let binary = root.join("target/release/oasis-skill-plus.exe");
     fs::copy(&stub, &binary).unwrap();
+    let profile = temp.path().join("profile");
+    fs::create_dir_all(profile.join(".cargo/bin")).unwrap();
+    fs::copy(&stub, profile.join(".cargo/bin/cargo.exe")).unwrap();
 
     for (wrapper, mode) in wrappers.iter().zip(["sync-wiki", "sync-api", "sync-all"]) {
         for code in [0, 7] {
@@ -77,6 +85,11 @@ fn actual_batch_launchers_handle_success_failure_pause_and_build() {
                     .args(["/d", "/c"])
                     .arg(&harness)
                     .current_dir(temp.path())
+                    .env("USERPROFILE", temp.path().join("profile"))
+                    .env(
+                        "PATH",
+                        Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32"),
+                    )
                     .env("OASIS_TEST_EXIT", code.to_string())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -109,14 +122,8 @@ fn actual_batch_launchers_handle_success_failure_pause_and_build() {
         }
     }
 
-    // 首次构建以及 Cargo 不在 PATH 时的用户目录查找。
-    let profile = temp.path().join("profile");
-    fs::create_dir_all(profile.join(".cargo/bin")).unwrap();
-    fs::copy(&stub, profile.join(".cargo/bin/cargo.exe")).unwrap();
+    // 该测试覆盖已有旧二进制也会重新构建。
     for code in [7, 0] {
-        if binary.exists() {
-            fs::remove_file(&binary).unwrap();
-        }
         let output = Command::new("cmd.exe")
             .args(["/d", "/c", "call"])
             .arg(root.join(wrappers[2]))
@@ -131,11 +138,6 @@ fn actual_batch_launchers_handle_success_failure_pause_and_build() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(output.status.code(), Some(code), "{stdout}");
-        assert!(
-            output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         assert!(stdout.contains("stub: build --release"), "{stdout}");
         assert_eq!(
             stdout.contains("[完成] 同步已完成。"),

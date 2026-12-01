@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::time::sleep;
 
-pub const DEFAULT_WIKI_BASE_URL: &str = "https://developer.gp.qq.com/wikieditor";
-pub const DEFAULT_API_BASE_URL: &str = "https://developer.gp.qq.com/api";
+pub const DEFAULT_WIKI_BASE_URL: &str = "https://developer.gp.qq.com";
+pub const DEFAULT_API_BASE_URL: &str = "https://developer.gp.qq.com";
 
 #[derive(Clone)]
 pub struct HttpJsonClient {
@@ -33,18 +33,18 @@ impl HttpJsonClient {
             retry_delay: Duration::from_millis(300),
         }
     }
-    async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+    async fn post_json<T: DeserializeOwned>(&self, url: &str, body: &Value) -> Result<T> {
         let mut last = None;
         for attempt in 0..=self.retries {
-            match self.client.get(url).send().await {
+            match self.client.post(url).json(body).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.json::<T>().await {
-                    Ok(v) => return Ok(v),
-                    Err(e) => last = Some(anyhow!(e)),
+                    Ok(value) => return Ok(value),
+                    Err(error) => last = Some(anyhow!(error)),
                 },
                 Ok(resp) => {
                     last = Some(anyhow!("request failed, status {}: {}", resp.status(), url))
                 }
-                Err(e) => last = Some(anyhow!(e)),
+                Err(error) => last = Some(anyhow!(error)),
             }
             if attempt < self.retries {
                 sleep(self.retry_delay.mul_f64((attempt + 1) as f64)).await;
@@ -96,53 +96,91 @@ impl WikiHttpClient {
     }
 }
 #[derive(Debug, Deserialize)]
-struct WikiEnvelope {
+struct DocsTreeEnvelope {
+    #[serde(default)]
     code: i64,
     #[serde(default)]
-    message: Option<String>,
+    msg: Option<String>,
+    data: DocsTreeData,
+}
+#[derive(Debug, Deserialize, Default)]
+struct DocsTreeData {
     #[serde(default)]
-    data: Vec<Value>,
+    items: Vec<Value>,
+}
+#[derive(Debug, Deserialize)]
+struct DocsDocumentEnvelope {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    msg: Option<String>,
+    data: Option<DocsDocumentData>,
+}
+#[derive(Debug, Deserialize, Default)]
+struct DocsDocumentData {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    path_hash: String,
+    #[serde(default)]
+    markdown: String,
+}
+#[derive(Debug)]
+pub struct MissingDocument;
+
+impl std::fmt::Display for MissingDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("official document is listed but unavailable")
+    }
+}
+
+impl std::error::Error for MissingDocument {}
+
+pub fn is_missing_document(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<MissingDocument>().is_some()
 }
 #[async_trait]
 impl WikiClient for WikiHttpClient {
     async fn fetch_category_tree(&self) -> Result<CategoryTree> {
-        let url = format!("{}/_api/look-Category", self.inner.base_url);
-        let p: WikiEnvelope = self.inner.get_json(&url).await?;
-        if p.code != 0 {
-            return Err(anyhow!(p
-                .message
-                .unwrap_or_else(|| format!("wiki API error: {url}"))));
-        }
-        let e = p.data.first().context("分类接口返回缺少数据")?;
-        let body = e
-            .get("Body")
-            .and_then(Value::as_str)
-            .context("分类接口返回缺少树结构内容")?;
+        let url = format!("{}/user/docssvr/GetTree", self.inner.base_url);
+        let p: DocsTreeEnvelope = self
+            .inner
+            .post_json(&url, &serde_json::json!({"category": "wiki"}))
+            .await?;
+        ensure_docs_success(p.code, p.msg, &url)?;
         Ok(CategoryTree {
-            tree: serde_json::from_str(body).context("分类树 JSON 无效")?,
-            version: value_i64(e, "Version"),
-            update_time: value_i64(e, "UpdateTime"),
+            tree: Value::Array(p.data.items),
+            version: 0,
+            update_time: 0,
         })
     }
     async fn fetch_article(&self, id: &str) -> Result<Article> {
-        let url = format!(
-            "{}/_api/query-articles?Id={}",
-            self.inner.base_url,
-            urlencoding::encode(id)
-        );
-        let p: WikiEnvelope = self.inner.get_json(&url).await?;
-        if p.code != 0 {
-            return Err(anyhow!(p
-                .message
-                .unwrap_or_else(|| format!("wiki API error: {url}"))));
+        let url = format!("{}/user/docssvr/GetDocument", self.inner.base_url);
+        let p: DocsDocumentEnvelope = self
+            .inner
+            .post_json(
+                &url,
+                &serde_json::json!({"category": "wiki", "path_hash": id}),
+            )
+            .await?;
+        if p.code == 170004 {
+            return Err(MissingDocument.into());
         }
-        let e = p.data.first().context(format!("词条 {id} 未返回数据"))?;
+        ensure_docs_success(p.code, p.msg, &url)?;
+        let data = p
+            .data
+            .ok_or_else(|| anyhow!("docs API response missing data: {url}"))?;
+        let article_id = if data.path_hash.is_empty() {
+            id
+        } else {
+            &data.path_hash
+        };
         Ok(Article {
-            id: e.get("Id").and_then(Value::as_str).unwrap_or(id).to_owned(),
-            title: value_string(e, "Title"),
-            body: value_string(e, "Body"),
-            update_time: value_i64(e, "UpdateTime").max(value_i64(e, "AddTime")),
-            add_time: value_i64(e, "AddTime"),
+            id: article_id.to_owned(),
+            title: data.title,
+            body: data.markdown,
+            update_time: 0,
+            add_time: 0,
         })
     }
     async fn download_image(&self, url: &str) -> Result<ImageDownload> {
@@ -177,26 +215,19 @@ impl WikiClient for WikiHttpClient {
     }
 }
 
-fn value_string(v: &Value, key: &str) -> String {
-    v.get(key)
-        .map(|x| {
-            x.as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| x.to_string())
-        })
-        .unwrap_or_default()
-}
-fn value_i64(v: &Value, key: &str) -> i64 {
-    v.get(key)
-        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
-        .unwrap_or(0)
+fn ensure_docs_success(code: i64, message: Option<String>, url: &str) -> Result<()> {
+    if code != 0 {
+        return Err(anyhow!(
+            message.unwrap_or_else(|| format!("docs API error: {url}"))
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait]
 pub trait ApiClient: Send + Sync {
-    async fn fetch_class_catalog(&self) -> Result<Value>;
-    async fn fetch_sorted_catalog(&self, family: &str) -> Result<Value>;
-    async fn fetch_detail(&self, family: &str, source_path: &str) -> Result<Value>;
+    async fn fetch_catalog(&self) -> Result<Value>;
+    async fn fetch_detail(&self, path_hash: &str) -> Result<Value>;
 }
 #[derive(Clone)]
 pub struct ApiHttpClient {
@@ -211,37 +242,30 @@ impl ApiHttpClient {
 }
 #[async_trait]
 impl ApiClient for ApiHttpClient {
-    async fn fetch_class_catalog(&self) -> Result<Value> {
-        self.inner
-            .get_json(&format!("{}/class/list/list.json", self.inner.base_url))
-            .await
+    async fn fetch_catalog(&self) -> Result<Value> {
+        let url = format!("{}/user/docssvr/GetTree", self.inner.base_url);
+        let p: DocsTreeEnvelope = self
+            .inner
+            .post_json(&url, &serde_json::json!({"category": "api"}))
+            .await?;
+        ensure_docs_success(p.code, p.msg, &url)?;
+        Ok(Value::Array(p.data.items))
     }
-    async fn fetch_sorted_catalog(&self, family: &str) -> Result<Value> {
-        self.inner
-            .get_json(&format!(
-                "{}/{}/list/sorted_list.json",
-                self.inner.base_url, family
-            ))
-            .await
-    }
-    async fn fetch_detail(&self, _family: &str, source_path: &str) -> Result<Value> {
-        self.inner
-            .get_json(&format!(
-                "{}/{}",
-                self.inner.base_url,
-                source_path.trim_start_matches('/')
-            ))
-            .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn values() {
-        let v = serde_json::json!({"Id":4,"UpdateTime":"2"});
-        assert_eq!(value_i64(&v, "Id"), 4);
-        assert_eq!(value_i64(&v, "UpdateTime"), 2);
+    async fn fetch_detail(&self, path_hash: &str) -> Result<Value> {
+        let url = format!("{}/user/docssvr/GetDocument", self.inner.base_url);
+        let p: DocsDocumentEnvelope = self
+            .inner
+            .post_json(
+                &url,
+                &serde_json::json!({"category": "api", "path_hash": path_hash}),
+            )
+            .await?;
+        ensure_docs_success(p.code, p.msg, &url)?;
+        let data = p
+            .data
+            .ok_or_else(|| anyhow!("docs API response missing data: {url}"))?;
+        Ok(
+            serde_json::json!({"title": data.title, "path_hash": data.path_hash, "markdown": data.markdown}),
+        )
     }
 }

@@ -14,11 +14,11 @@
 | 文档范围 | 同步结果 |
 | --- | --- |
 | 官方 Wiki | 分类目录、文章 Markdown、图片资源、Wiki 总索引、文章 TSV 索引 |
-| 官方 API | `class`、`cppenum`、`cppstruct`、`globalfunc` 四类 API Markdown、family 索引、符号 TSV 索引 |
+| 官方 API | 新版 API Markdown 文档树、API 索引、符号 TSV 索引 |
 | 增量状态 | `.oasis-sync/manifest.json` 与 `.oasis-sync/api-manifest.json` |
 | 查询资料 | `docs/wiki`、`docs/api` 及其索引文件 |
 
-Wiki 默认来源为 `https://developer.gp.qq.com/wikieditor`，API 默认来源为 `https://developer.gp.qq.com/api`。同步命令支持自定义地址，便于测试或使用镜像服务。
+Wiki 和 API 同步请求默认使用接口根地址 `https://developer.gp.qq.com`，页面链接仍分别使用 `https://developer.gp.qq.com/oasiswikiweb` 和 `https://developer.gp.qq.com/oasisapiweb`。同步命令支持自定义接口地址，便于测试或使用镜像服务。
 
 ## 同步文档
 
@@ -57,7 +57,7 @@ cargo run -- query --project-root . \
 
 # 在指定 API family 中查询
 cargo run -- query --project-root . \
-  --scope api --family class --query AActor --exact
+  --scope api --family api --query Pawn --exact
 ```
 
 查询支持：
@@ -66,7 +66,7 @@ cargo run -- query --project-root . \
 - `--mode search|verify-api`
 - `--format json|text`
 - `--limit <数量>`
-- `--family class|cppenum|cppstruct|globalfunc`
+- `--family api`
 - `--exact`：只接受索引命中，不回退到 Markdown
 
 普通查询优先使用 TSV 索引；索引不完整时会继续搜索 Markdown。API 存在性核验建议使用 `--mode verify-api --scope api --exact`，避免把正文中的普通提及当成 API 证据。

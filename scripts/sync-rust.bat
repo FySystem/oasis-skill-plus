@@ -12,6 +12,9 @@ chcp 65001 >nul
 
 set "BINARY=target\release\oasis-skill-plus.exe"
 if not exist "%BINARY%" goto build_release
+where cargo >nul 2>nul
+if not errorlevel 1 goto build_release
+if exist "%USERPROFILE%\.cargo\bin\cargo.exe" goto build_release
 goto run_sync
 
 :build_release
@@ -25,7 +28,7 @@ goto cargo_not_found
 
 :cargo_ready
 if not defined CARGO set "CARGO=cargo"
-echo [信息] 未找到 Rust release 程序，正在构建...
+echo [信息] 正在构建最新 Rust release 程序...
 "%CARGO%" build --release
 if errorlevel 1 goto build_failed
 

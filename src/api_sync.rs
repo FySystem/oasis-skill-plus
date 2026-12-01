@@ -1,12 +1,7 @@
-//! Synchronisation of the four developer API families.
-//!
-//! Catalogs are fetched concurrently, all details are fetched with a bounded
-//! worker pool, and files are only published after the complete detail phase
-//! succeeds. A failed request therefore leaves the previous API tree intact.
+//! Synchronisation of the new API Markdown tree.
 
 use crate::{
     api::ApiClient,
-    api_markdown::{render_api_markdown, ApiMarkdownContext},
     index::{render_api_symbol_index, ApiSymbolIndexRow},
     manifest::{hash_content, SCHEMA_VERSION},
     markdown::{relative_markdown_path, sanitize_path_segment},
@@ -26,7 +21,7 @@ use tokio::{fs, sync::Semaphore};
 pub const API_OUTPUT_ROOT: &str = "docs/api";
 pub const API_MANIFEST_PATH: &str = ".oasis-sync/api-manifest.json";
 pub const API_SYMBOL_INDEX_PATH: &str = "docs/api/symbol-index.tsv";
-pub const API_FAMILIES: [&str; 4] = ["class", "cppenum", "cppstruct", "globalfunc"];
+pub const API_FAMILIES: [&str; 1] = ["api"];
 
 /// A single API detail document. `description` is kept in memory for the
 /// symbol index and omitted from the persisted manifest, matching JavaScript.
@@ -34,6 +29,8 @@ pub const API_FAMILIES: [&str; 4] = ["class", "cppenum", "cppstruct", "globalfun
 pub struct ApiEntity {
     pub family: String,
     pub name: String,
+    #[serde(rename = "pathHash", alias = "path_hash", default)]
+    pub path_hash: String,
     #[serde(rename = "sourcePath", alias = "source_path")]
     pub source_path: String,
     #[serde(rename = "outputPath", alias = "output_path")]
@@ -146,48 +143,25 @@ pub async fn save_api_manifest(path: impl AsRef<Path>, manifest: &ApiManifest) -
     Ok(())
 }
 
-pub fn normalize_api_source_path(family: &str, source_path: &str) -> String {
-    let normalized = source_path
+pub fn normalize_api_source_path(_family: &str, source_path: &str) -> String {
+    source_path
         .replace('\\', "/")
         .trim_start_matches('/')
-        .to_owned();
-    if normalized.starts_with(&format!("{family}/detail/")) {
-        normalized
-    } else if family == "class" && normalized.starts_with("detail/class/") {
-        format!("class/detail/{}", &normalized["detail/class/".len()..])
-    } else {
-        normalized
-    }
+        .to_owned()
 }
 
-pub fn build_api_output_path(family: &str, source_path: &str, bucket_path: &[String]) -> String {
-    if family == "class" {
-        let normalized = normalize_api_source_path(family, source_path);
-        let relative = normalized
-            .strip_prefix("class/detail/")
-            .unwrap_or(normalized.as_str());
-        let without_extension = relative.strip_suffix(".json").unwrap_or(relative);
-        let mut segments: Vec<String> = without_extension
-            .split('/')
-            .map(sanitize_path_segment)
-            .collect();
-        let file = segments.pop().unwrap_or_else(|| "未命名".to_owned());
-        let mut path = vec![API_OUTPUT_ROOT.to_owned(), family.to_owned()];
-        path.extend(segments);
-        path.push(format!("{file}.md"));
-        return path.join("/");
-    }
-
-    let source_name = source_path
-        .rsplit('/')
-        .next()
+pub fn build_api_output_path(_family: &str, source_path: &str, _bucket_path: &[String]) -> String {
+    let path = source_path
+        .strip_prefix("api/")
         .unwrap_or(source_path)
-        .strip_suffix(".json")
-        .unwrap_or_else(|| source_path.rsplit('/').next().unwrap_or(source_path));
-    let mut path = vec![API_OUTPUT_ROOT.to_owned(), family.to_owned()];
-    path.extend(bucket_path.iter().map(sanitize_path_segment));
-    path.push(format!("{}.md", sanitize_path_segment(source_name)));
-    path.join("/")
+        .trim_end_matches(".md");
+    format!(
+        "{API_OUTPUT_ROOT}/{}.md",
+        path.split('/')
+            .map(sanitize_path_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -209,7 +183,7 @@ fn string_value(value: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-fn flatten_class(
+fn flatten_docs(
     nodes: &Value,
     ancestry: &[String],
     records: &mut Vec<ApiEntity>,
@@ -219,15 +193,16 @@ fn flatten_class(
         return;
     };
     for node in nodes {
-        let typ = string_value(node.get("Type"));
-        let label = string_value(node.get("Label").or_else(|| node.get("Name")));
-        if typ == "class" {
-            let name = string_value(node.get("Name")).if_empty_then(&label);
-            let source_path = normalize_api_source_path("class", &string_value(node.get("Path")));
-            let output_path = build_api_output_path("class", &source_path, &[]);
+        let label = string_value(node.get("title").or_else(|| node.get("name")));
+        let path_hash = string_value(node.get("path_hash"));
+        let is_file = node.get("type").and_then(Value::as_str) == Some("file");
+        if is_file && !path_hash.is_empty() {
+            let source_path = string_value(node.get("path"));
+            let output_path = build_api_output_path("api", &source_path, ancestry);
             records.push(ApiEntity {
-                family: "class".to_owned(),
-                name: name.clone(),
+                family: "api".into(),
+                name: label.clone(),
+                path_hash,
                 source_path,
                 output_path: output_path.clone(),
                 bucket_path: ancestry.to_vec(),
@@ -240,60 +215,19 @@ fn flatten_class(
                 children: Vec::new(),
             });
         } else {
-            let mut next_ancestry = ancestry.to_vec();
+            let mut path = ancestry.to_vec();
             if !label.is_empty() {
-                next_ancestry.push(label.clone());
+                path.push(label.clone());
             }
             let mut children = Vec::new();
-            flatten_class(
-                node.get("Children").unwrap_or(&Value::Null),
-                &next_ancestry,
+            flatten_docs(
+                node.get("children").unwrap_or(&Value::Null),
+                &path,
                 records,
                 &mut children,
             );
             index_nodes.push(IndexNode {
                 label,
-                entity: false,
-                output_path: String::new(),
-                children,
-            });
-        }
-    }
-}
-
-fn flatten_sorted(
-    family: &str,
-    tree: &Value,
-    bucket_path: &[String],
-    records: &mut Vec<ApiEntity>,
-    index_nodes: &mut Vec<IndexNode>,
-) {
-    let Some(tree) = tree.as_object() else { return };
-    for (name, value) in tree {
-        if let Some(source) = value.as_str() {
-            let source_path = normalize_api_source_path(family, source);
-            let output_path = build_api_output_path(family, &source_path, bucket_path);
-            records.push(ApiEntity {
-                family: family.to_owned(),
-                name: name.clone(),
-                source_path,
-                output_path: output_path.clone(),
-                bucket_path: bucket_path.to_vec(),
-                ..Default::default()
-            });
-            index_nodes.push(IndexNode {
-                label: name.clone(),
-                entity: true,
-                output_path,
-                children: Vec::new(),
-            });
-        } else {
-            let mut next_bucket = bucket_path.to_vec();
-            next_bucket.push(name.clone());
-            let mut children = Vec::new();
-            flatten_sorted(family, value, &next_bucket, records, &mut children);
-            index_nodes.push(IndexNode {
-                label: name.clone(),
                 entity: false,
                 output_path: String::new(),
                 children,
@@ -356,7 +290,10 @@ fn symbol_index(entities: &[ApiEntity]) -> String {
                 name: entity.name.clone(),
                 symbol_path,
                 source_json_path: entity.source_path.clone(),
-                source_json_url: format!("https://developer.gp.qq.com/api/{}", entity.source_path),
+                source_json_url: format!(
+                    "https://developer.gp.qq.com/oasisapiweb/#/?path_hash={}",
+                    entity.path_hash
+                ),
                 markdown_file: entity.output_path.clone(),
                 description: entity.description.clone(),
             }
@@ -483,72 +420,20 @@ where
     let manifest_path = absolute_path(&root, API_MANIFEST_PATH);
     let previous = load_api_manifest(&manifest_path).await?;
 
-    emit(&on_progress, "catalogs", 0, API_FAMILIES.len(), false);
-    let mut catalogs = FuturesUnordered::new();
-    for family in API_FAMILIES {
-        let client = client.clone();
-        catalogs.push(async move {
-            let catalog = if family == "class" {
-                client.fetch_class_catalog().await?
-            } else {
-                client.fetch_sorted_catalog(family).await?
-            };
-            Ok::<_, anyhow::Error>((family, catalog))
-        });
-    }
-
-    let mut flattened = HashMap::new();
-    let mut family_nodes = HashMap::new();
-    let mut family_summaries = HashMap::new();
-    let mut catalogs_done = 0;
-    while let Some(result) = catalogs.next().await {
-        let (family, catalog) = result?;
-        let mut records = Vec::new();
-        let mut nodes = Vec::new();
-        if family == "class" {
-            flatten_class(&catalog, &[], &mut records, &mut nodes);
-        } else {
-            flatten_sorted(family, &catalog, &[], &mut records, &mut nodes);
-        }
-        family_summaries.insert(
-            family.to_owned(),
-            FamilySummary {
-                count: records.len(),
-            },
-        );
-        family_nodes.insert(family.to_owned(), nodes);
-        flattened.insert(family, records);
-        catalogs_done += 1;
-        emit(
-            &on_progress,
-            "catalogs",
-            catalogs_done,
-            API_FAMILIES.len(),
-            catalogs_done == API_FAMILIES.len(),
-        );
-    }
-
-    let mut records: Vec<ApiEntity> = API_FAMILIES
-        .iter()
-        .flat_map(|family| flattened.remove(family).unwrap_or_default())
-        .collect();
-    let output_by_source: Arc<HashMap<String, String>> = Arc::new(
-        records
-            .iter()
-            .map(|record| (record.source_path.clone(), record.output_path.clone()))
-            .collect(),
-    );
-    let mut name_counts = HashMap::<String, usize>::new();
-    for record in &records {
-        *name_counts.entry(record.name.clone()).or_default() += 1;
-    }
-    let unique_by_name: Arc<HashMap<String, String>> = Arc::new(
-        records
-            .iter()
-            .filter(|record| name_counts.get(&record.name) == Some(&1))
-            .map(|record| (record.name.clone(), record.output_path.clone()))
-            .collect(),
-    );
+    emit(&on_progress, "catalogs", 0, 1, false);
+    let catalog = client.fetch_catalog().await?;
+    let mut records = Vec::new();
+    let mut nodes = Vec::new();
+    flatten_docs(&catalog, &[], &mut records, &mut nodes);
+    let family_summaries = HashMap::from([(
+        "api".to_owned(),
+        FamilySummary {
+            count: records.len(),
+        },
+    )]);
+    let family_nodes = HashMap::from([("api".to_owned(), nodes)]);
+    emit(&on_progress, "catalogs", 1, 1, true);
+    let mut records = records;
 
     emit(&on_progress, "details", 0, records.len(), false);
     if records.is_empty() {
@@ -559,22 +444,20 @@ where
     for record in records.drain(..) {
         let client = client.clone();
         let semaphore = semaphore.clone();
-        let output_by_source = output_by_source.clone();
-        let unique_by_name = unique_by_name.clone();
         details.push(async move {
             let _permit = semaphore.acquire_owned().await?;
-            let detail = client
-                .fetch_detail(&record.family, &record.source_path)
-                .await?;
-            let body = render_api_markdown(&ApiMarkdownContext {
-                family: record.family.clone(),
-                detail: detail.clone(),
-                output_path: record.output_path.clone(),
-                output_path_by_source_path: output_by_source,
-                unique_output_path_by_name: unique_by_name,
-            })?;
+            let detail = client.fetch_detail(&record.path_hash).await?;
+            let body = detail
+                .get("markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let mut record = record;
-            record.description = string_value(detail.get("Description"));
+            record.description = detail
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&record.name)
+                .to_owned();
             record.content_hash = hash_content(&body);
             Ok::<_, anyhow::Error>((record, body))
         });
@@ -717,36 +600,19 @@ where
     })
 }
 
-trait IfEmpty {
-    fn if_empty_then(self, fallback: &str) -> String;
-}
-impl IfEmpty for String {
-    fn if_empty_then(self, fallback: &str) -> String {
-        if self.is_empty() {
-            fallback.to_owned()
-        } else {
-            self
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn output_paths_and_normalization() {
+    fn output_paths_follow_catalog_paths() {
         assert_eq!(
-            normalize_api_source_path("class", "detail/class/A/B.json"),
-            "class/detail/A/B.json"
+            build_api_output_path("api", "api/manual/入门.md", &[]),
+            "docs/api/manual/入门.md"
         );
         assert_eq!(
-            build_api_output_path("class", "class/detail/A/B.json", &[]),
-            "docs/api/class/A/B.md"
-        );
-        assert_eq!(
-            build_api_output_path("cppenum", "cppenum/detail/X.json", &["A".into()]),
-            "docs/api/cppenum/A/X.md"
+            build_api_output_path("api", "api/auto/Pawn.md", &[]),
+            "docs/api/auto/Pawn.md"
         );
     }
 
@@ -755,10 +621,10 @@ mod tests {
         let text = symbol_index(&[ApiEntity {
             family: "cppenum".into(),
             name: "Phase".into(),
+            path_hash: "cppenum/Phase".into(),
             source_path: "cppenum/detail/Phase.json".into(),
             output_path: "docs/api/cppenum/A/Phase.md".into(),
             bucket_path: vec!["A".into()],
-            description: "demo".into(),
             ..Default::default()
         }]);
         assert!(text.contains("cppenum\tPhase\tA / Phase"));

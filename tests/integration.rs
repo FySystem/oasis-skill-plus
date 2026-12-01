@@ -1,15 +1,18 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use oasis_skill_plus::{
-    api::{ApiClient, CategoryTree, ImageDownload, WikiClient},
+    api::{
+        ApiClient, CategoryTree, ImageDownload, MissingDocument, WikiClient, DEFAULT_API_BASE_URL,
+        DEFAULT_WIKI_BASE_URL,
+    },
     api_sync::{sync_api, ApiManifest, ApiSyncOptions},
     manifest::Manifest,
     sync::{sync_wiki, SyncOptions},
 };
 use serde_json::{json, Value};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, sync::Arc};
 use wiremock::{
-    matchers::{method, path, query_param},
+    matchers::{body_json, method, path},
     Mock, MockServer, ResponseTemplate,
 };
 
@@ -33,9 +36,8 @@ impl WikiClient for WikiFixture {
         Ok(oasis_skill_plus::Article {
             id: id.to_owned(),
             title: "Hello".to_owned(),
-            body:
-                "# Hello\n\nSee [the guide](https://developer.gp.qq.com/wikieditor/#/article/42)."
-                    .to_owned(),
+            body: "# Hello\n\nSee [the guide](https://developer.gp.qq.com/oasiswikiweb/#/index?path_hash=42)."
+                .to_owned(),
             update_time: 8,
             add_time: 7,
         })
@@ -74,38 +76,17 @@ struct ApiFixture;
 
 #[async_trait]
 impl ApiClient for ApiFixture {
-    async fn fetch_class_catalog(&self) -> Result<Value> {
-        Ok(json!([{
-            "Type": "class",
-            "Name": "AActor",
-            "Path": "class/detail/AActor.json"
-        }]))
+    async fn fetch_catalog(&self) -> Result<Value> {
+        Ok(json!([{"type":"dir","name":"指南","children":[
+            {"type":"file","name":"入门","title":"入门","path_hash":"intro","path":"api/manual/入门.md","children":[]},
+            {"type":"file","name":"Pawn","title":"Pawn API","path_hash":"pawn","path":"api/auto/Pawn.md","children":[]}
+        ]}]))
     }
 
-    async fn fetch_sorted_catalog(&self, family: &str) -> Result<Value> {
-        Ok(json!({
-            "Gameplay": {
-                format!("{family}Symbol"): format!("{family}/detail/{family}Symbol.json")
-            }
-        }))
-    }
-
-    async fn fetch_detail(&self, family: &str, source_path: &str) -> Result<Value> {
-        let name = Path::new(source_path)
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("Unknown");
-        Ok(match family {
-            "class" => {
-                json!({"Name": name, "Description": "Base class", "Variables": [], "Functions": []})
-            }
-            "cppenum" => {
-                json!({"Name": name, "Variables": [{"Name": "None", "Value": "0", "Description": "Empty"}]})
-            }
-            "cppstruct" => json!({"Name": name, "Variables": []}),
-            "globalfunc" => json!({"Name": name, "Params": [], "Return": null}),
-            _ => json!({"Name": name}),
-        })
+    async fn fetch_detail(&self, path_hash: &str) -> Result<Value> {
+        Ok(
+            json!({"title":path_hash,"path_hash":path_hash,"markdown":format!("# {path_hash}\n\nAPI 文档正文")}),
+        )
     }
 }
 
@@ -205,20 +186,17 @@ async fn api_sync_writes_all_families_and_searchable_symbol_index() {
     .await
     .unwrap();
 
-    assert_eq!(result.total_entities, 4);
-    assert_eq!(result.created_count, 4);
+    assert_eq!(result.total_entities, 2);
+    assert_eq!(result.created_count, 2);
     assert!(temp.path().join("docs/api/000_索引.md").is_file());
-    for family in ["class", "cppenum", "cppstruct", "globalfunc"] {
-        assert!(temp
-            .path()
-            .join(format!("docs/api/{family}/000_索引.md"))
-            .is_file());
-    }
+    assert!(temp.path().join("docs/api/manual/入门.md").is_file());
+    assert!(temp.path().join("docs/api/auto/Pawn.md").is_file());
+    assert!(temp.path().join("docs/api/symbol-index.tsv").is_file());
     let symbols = fs::read_to_string(temp.path().join("docs/api/symbol-index.tsv")).unwrap();
     assert!(symbols.starts_with(
         "kind\tname\tsymbol_path\tsource_json_path\tsource_json_url\tmarkdown_file\tdescription\n"
     ));
-    assert!(symbols.contains("AActor"));
+    assert!(symbols.contains("Pawn API"));
     let manifest = fs::read_to_string(temp.path().join(".oasis-sync/api-manifest.json")).unwrap();
     assert!(manifest.contains("schemaVersion"));
 }
@@ -256,27 +234,33 @@ async fn api_sync_repairs_missing_documents_and_indexes_from_manifest() {
 #[tokio::test]
 async fn http_clients_validate_envelopes_and_encode_parameters() {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/_api/look-Category"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "code": 0,
-            "data": [{"Body": "[{\"label\":\"Root\",\"type\":0}]", "Version": 3, "UpdateTime": 4}]
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/_api/query-articles"))
-        .and(query_param("Id", "A B"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "code": 0,
-            "data": [{"Id": "A B", "Title": "Encoded", "Body": "body", "UpdateTime": 5}]
-        })))
-        .mount(&server)
-        .await;
+    Mock::given(method("POST"))
+        .and(path("/user/docssvr/GetTree"))
+        .and(body_json(json!({"category":"wiki"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code":0,"msg":"","data":{"items":[{"type":"dir","name":"版本日志","path":"wiki/版本日志","path_hash":"","children":[{"type":"file","name":"1.39 Release Notes","title":"","path":"wiki/版本日志/1.39 Release Notes.md","path_hash":"oJFtAvFW","children":[]}]}]}})))
+        .mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/user/docssvr/GetDocument"))
+        .and(body_json(json!({"category":"wiki","path_hash":"oJFtAvFW"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code":0,"msg":"","data":{"title":"1.39 Release Notes","path_hash":"oJFtAvFW","markdown":"# 1.39 Release Notes\n"}})))
+        .mount(&server).await;
 
     let client = oasis_skill_plus::WikiHttpClient::new(server.uri());
     let tree = client.fetch_category_tree().await.unwrap();
-    assert_eq!(tree.version, 3);
-    let article = client.fetch_article("A B").await.unwrap();
-    assert_eq!(article.title, "Encoded");
+    assert_eq!(tree.tree[0]["children"][0]["name"], "1.39 Release Notes");
+    let article = client.fetch_article("oJFtAvFW").await.unwrap();
+    assert_eq!(article.title, "1.39 Release Notes");
+    assert_eq!(article.body, "# 1.39 Release Notes\n");
+    assert_eq!(DEFAULT_WIKI_BASE_URL, "https://developer.gp.qq.com");
+    assert_eq!(DEFAULT_API_BASE_URL, "https://developer.gp.qq.com");
+    Mock::given(method("POST"))
+        .and(path("/user/docssvr/GetDocument"))
+        .and(body_json(json!({"category":"wiki","path_hash":"missing"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":170004,"msg":"doc not found"})),
+        )
+        .mount(&server)
+        .await;
+    let error = client.fetch_article("missing").await.unwrap_err();
+    assert!(error.downcast_ref::<MissingDocument>().is_some());
 }

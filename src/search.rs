@@ -16,7 +16,7 @@ use std::thread;
 
 const API_INDEX_PATH: &str = "docs/api/symbol-index.tsv";
 const WIKI_INDEX_PATH: &str = "docs/wiki/article-index.tsv";
-const SUPPORTED_FAMILIES: [&str; 4] = ["class", "cppenum", "cppstruct", "globalfunc"];
+const SUPPORTED_FAMILIES: [&str; 1] = ["api"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -373,7 +373,7 @@ fn normalize_options(input: &SearchOptions) -> Result<SearchOptions, SearchError
         if !SUPPORTED_FAMILIES.contains(&family.as_str()) {
             return Err(SearchError::with_details(
                 "INVALID_ARGUMENTS",
-                "family 只支持 class / cppenum / cppstruct / globalfunc。",
+                "family 只支持 api。",
                 json!({ "family": family }),
             ));
         }

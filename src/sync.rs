@@ -1,5 +1,5 @@
 use crate::{
-    api::{Article, WikiClient},
+    api::{is_missing_document, Article, WikiClient},
     manifest::{
         diff_manifest, hash_content, load_manifest, save_manifest, ArticleRecord, Manifest,
     },
@@ -80,18 +80,26 @@ fn parse_tree(v: &Value) -> Vec<TreeEntry> {
         .unwrap_or_default()
 }
 fn parse_node(v: &Value) -> TreeEntry {
-    let article = v.get("type").and_then(Value::as_i64) == Some(1);
-    let label = v
-        .get("label")
-        .or_else(|| v.get("Label"))
-        .and_then(Value::as_str)
+    let article = v.get("type").and_then(Value::as_str) == Some("file")
+        || v.get("type").and_then(Value::as_i64) == Some(1);
+    let label = ["title", "name", "label", "Label"]
+        .iter()
+        .find_map(|key| {
+            v.get(*key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or_default()
         .to_owned();
-    let id = v.get("id").or_else(|| v.get("Id")).map(|x| {
-        x.as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| x.to_string())
-    });
+    let id = v
+        .get("path_hash")
+        .or_else(|| v.get("id"))
+        .or_else(|| v.get("Id"))
+        .map(|x| {
+            x.as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| x.to_string())
+        });
     let children = parse_tree(
         v.get("children")
             .or_else(|| v.get("Children"))
@@ -180,7 +188,10 @@ fn build_tsv(records: &[ArticleRecord]) -> String {
     let mut s = "id\ttitle\twiki_path\turl\tfile\n".to_owned();
     for r in records {
         let tree = r.tree_path.join("/");
-        let url = format!("https://developer.gp.qq.com/wikieditor/#/catalog/{}", r.id);
+        let url = format!(
+            "https://developer.gp.qq.com/oasiswikiweb/#/index?path_hash={}",
+            r.id
+        );
         s.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
             r.id,
@@ -218,22 +229,29 @@ where
         let s = sem.clone();
         tasks.push(async move {
             let _permit = s.acquire_owned().await?;
-            let a = c.fetch_article(&id).await?;
-            let normalized_body = normalize_markdown(&a.body);
-            Ok::<_, anyhow::Error>(PreparedArticle {
-                article: a,
-                tree_path: tree,
-                output_path: String::new(),
-                linked_body: normalized_body,
-                image_urls: Vec::new(),
-            })
+            match c.fetch_article(&id).await {
+                Ok(article) => {
+                    let normalized_body = normalize_markdown(&article.body);
+                    Ok::<_, anyhow::Error>(Some(PreparedArticle {
+                        article,
+                        tree_path: tree,
+                        output_path: String::new(),
+                        linked_body: normalized_body,
+                        image_urls: Vec::new(),
+                    }))
+                }
+                Err(error) if is_missing_document(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
         });
     }
     let mut prepared = Vec::new();
     let total = tasks.len();
     let mut current = 0;
-    while let Some(r) = tasks.next().await {
-        prepared.push(r?);
+    while let Some(result) = tasks.next().await {
+        if let Some(article) = result? {
+            prepared.push(article);
+        }
         current += 1;
         emit(
             &on_progress,
@@ -279,7 +297,7 @@ where
         unique.len(),
         unique.is_empty(),
     );
-    let image_map: HashMap<String, String> = unique
+    let mut image_map: HashMap<String, String> = unique
         .iter()
         .map(|u| {
             (
@@ -300,8 +318,8 @@ where
     );
     fs::create_dir_all(&staging).await?;
     let image_sem = Arc::new(Semaphore::new(options.image_concurrency.max(1)));
-    let prev_images = previous.images.clone();
     let mut dl_tasks = FuturesUnordered::new();
+    let prev_images = previous.images.clone();
     for url in unique.clone() {
         let c = client.clone();
         let s = image_sem.clone();
@@ -313,30 +331,27 @@ where
             let _p = s.acquire_owned().await?;
             let target = abs(&root, &out);
             if old.as_deref() == Some(&out) && fs::metadata(&target).await.is_ok() {
-                return Ok::<_, anyhow::Error>((url, false));
+                return Ok::<_, anyhow::Error>((url, false, false));
             }
-            let d = c.download_image(&url).await?;
+            let d = match c.download_image(&url).await {
+                Ok(download) => download,
+                Err(_) => return Ok((url, false, true)),
+            };
             let file = stage.join(Path::new(&out).file_name().unwrap());
             fs::write(file, d.bytes).await?;
-            Ok((url, true))
+            Ok((url, true, false))
         });
     }
     let mut image_downloads = 0;
+    let mut failed_images = HashSet::new();
     let mut image_current = 0;
-    let mut image_error = None;
-    while let Some(r) = dl_tasks.next().await {
-        match r {
-            Ok((_u, downloaded)) => {
-                if downloaded {
-                    image_downloads += 1;
-                }
-            }
-            Err(error) => {
-                // 继续排空任务，确保所有在途请求结束后再清理 staging 并返回首个错误。
-                if image_error.is_none() {
-                    image_error = Some(error);
-                }
-            }
+    while let Some(result) = dl_tasks.next().await {
+        let (url, downloaded, failed) = result?;
+        if downloaded {
+            image_downloads += 1;
+        }
+        if failed {
+            failed_images.insert(url);
         }
         image_current += 1;
         emit(
@@ -348,32 +363,26 @@ where
             image_current == unique.len(),
         );
     }
-    if let Some(error) = image_error {
-        let _ = fs::remove_dir_all(&staging).await;
-        return Err(error);
-    }
-    // 所有下载成功后再发布 staging，失败时保留上一份图片树。
-    // 将整个发布阶段包在统一的错误清理路径中，避免 rename/create_dir 等中途失败
-    // 时留下 .oasis-sync/images-* 临时目录。
+    image_map.retain(|url, _| !failed_images.contains(url));
+    // staging 与工作区同卷，成功下载的图片直接 rename 发布。
     let publish_result = async {
         for url in &unique {
-            if prev_images
-                .get(url)
-                .map(|p| p == image_map.get(url).unwrap())
-                .unwrap_or(false)
-                && fs::metadata(abs(root, image_map.get(url).unwrap()))
-                    .await
-                    .is_ok()
+            if failed_images.contains(url)
+                || (prev_images
+                    .get(url)
+                    .map(|p| Some(p) == image_map.get(url))
+                    .unwrap_or(false)
+                    && fs::metadata(abs(root, image_map.get(url).unwrap()))
+                        .await
+                        .is_ok())
             {
                 continue;
             }
             let src = staging.join(Path::new(image_map.get(url).unwrap()).file_name().unwrap());
             let dst = abs(root, image_map.get(url).unwrap());
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p).await?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).await?;
             }
-            // staging 与工作区同卷，rename 可直接发布图片，避免再次复制字节；Windows
-            // rename 不覆盖目标，所以先删除旧文件，复用中的图片已在上面跳过。
             if fs::metadata(&dst).await.is_ok() {
                 fs::remove_file(&dst).await?;
             }
@@ -585,6 +594,25 @@ mod tests {
         .unwrap();
         assert_eq!(r.total_articles, 1);
         assert!(abs(td.path(), "docs/wiki/分类/1_文章.md").exists());
+    }
+    #[test]
+    fn parse_tree_falls_back_to_name_when_title_is_empty() {
+        let nodes = parse_tree(&serde_json::json!([{
+            "type": "dir",
+            "title": "",
+            "name": "版本日志",
+            "children": [{
+                "type": "file",
+                "title": "",
+                "name": "1.39 Release Notes",
+                "path_hash": "oJFtAvFW",
+                "children": []
+            }]
+        }]));
+        let mut leaves = Vec::new();
+        flatten(&nodes, &[], &mut leaves);
+        assert_eq!(leaves[0].1, "1.39 Release Notes");
+        assert_eq!(leaves[0].2, vec!["版本日志"]);
     }
 
     #[tokio::test]
