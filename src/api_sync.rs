@@ -446,13 +446,20 @@ where
         let semaphore = semaphore.clone();
         details.push(async move {
             let _permit = semaphore.acquire_owned().await?;
-            let detail = client.fetch_detail(&record.path_hash).await?;
+            let detail = client
+                .fetch_catalog_detail(&record.path_hash, &record.source_path)
+                .await?;
             let body = detail
                 .get("markdown")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
             let mut record = record;
+            if let Some(path_hash) = detail.get("path_hash").and_then(Value::as_str) {
+                if !path_hash.is_empty() && path_hash != record.path_hash {
+                    record.path_hash = path_hash.to_owned();
+                }
+            }
             record.description = detail
                 .get("title")
                 .and_then(Value::as_str)

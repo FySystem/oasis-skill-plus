@@ -228,6 +228,10 @@ fn ensure_docs_success(code: i64, message: Option<String>, url: &str) -> Result<
 pub trait ApiClient: Send + Sync {
     async fn fetch_catalog(&self) -> Result<Value>;
     async fn fetch_detail(&self, path_hash: &str) -> Result<Value>;
+
+    async fn fetch_catalog_detail(&self, path_hash: &str, _source_path: &str) -> Result<Value> {
+        self.fetch_detail(path_hash).await
+    }
 }
 #[derive(Clone)]
 pub struct ApiHttpClient {
@@ -260,6 +264,12 @@ impl ApiClient for ApiHttpClient {
                 &serde_json::json!({"category": "api", "path_hash": path_hash}),
             )
             .await?;
+        if p.code == 170004 {
+            return Err(anyhow::Error::new(MissingDocument).context(
+                p.msg
+                    .unwrap_or_else(|| format!("docs API document not found: {path_hash}")),
+            ));
+        }
         ensure_docs_success(p.code, p.msg, &url)?;
         let data = p
             .data
@@ -267,5 +277,51 @@ impl ApiClient for ApiHttpClient {
         Ok(
             serde_json::json!({"title": data.title, "path_hash": data.path_hash, "markdown": data.markdown}),
         )
+    }
+
+    async fn fetch_catalog_detail(&self, path_hash: &str, source_path: &str) -> Result<Value> {
+        let original_error = match self.fetch_detail(path_hash).await {
+            Err(error) if is_missing_document(&error) => error,
+            result => return result,
+        };
+        let filename = source_path.rsplit('/').next().unwrap_or_default();
+        let Some(query) = filename.strip_suffix(".md").filter(|name| !name.is_empty()) else {
+            return Err(original_error);
+        };
+        let url = format!("{}/user/docssvr/Search", self.inner.base_url);
+        let response: Value = self
+            .inner
+            .post_json(
+                &url,
+                &serde_json::json!({"repos": ["api"], "query": query, "page": 1, "pageSize": 20}),
+            )
+            .await?;
+        let code = response["code"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("docs API search response missing code: {url}"))?;
+        ensure_docs_success(code, response["msg"].as_str().map(str::to_owned), &url)?;
+        let Some(hits) = response
+            .pointer("/data/apiResults/hits")
+            .and_then(Value::as_array)
+        else {
+            return Err(original_error);
+        };
+        let mut hashes = hits
+            .iter()
+            .filter(|hit| {
+                hit["path"]
+                    .as_str()
+                    .and_then(|path| path.rsplit('/').next())
+                    == Some(filename)
+            })
+            .filter_map(|hit| hit["path_hash"].as_str())
+            .filter(|hash| !hash.is_empty() && *hash != path_hash);
+        let Some(replacement) = hashes.next() else {
+            return Err(original_error);
+        };
+        if hashes.any(|hash| hash != replacement) {
+            return Err(original_error);
+        }
+        self.fetch_detail(replacement).await
     }
 }

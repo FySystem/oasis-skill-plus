@@ -232,6 +232,72 @@ async fn api_sync_repairs_missing_documents_and_indexes_from_manifest() {
 }
 
 #[tokio::test]
+async fn api_sync_recovers_moved_document_by_exact_filename() {
+    let server = MockServer::start().await;
+    let source_path = "api/auto/VehicleSkill/VehicleFlySkillHandle.md";
+    let moved_path = "auto/VehicleSkill/CG041_FlyCar/VehicleFlySkillHandle.md";
+    for (endpoint, request, response) in [
+        (
+            "GetTree",
+            json!({"category":"api"}),
+            json!({"code":0,"data":{"items":[
+                {"type":"file","title":"VehicleFlySkillHandle","path_hash":"78ejdGpT","path":source_path}
+            ]}}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"api","path_hash":"78ejdGpT"}),
+            json!({"code":170004,"msg":"content not found"}),
+        ),
+        (
+            "Search",
+            json!({"repos":["api"],"query":"VehicleFlySkillHandle","page":1,"pageSize":20}),
+            json!({"code":0,"data":{"apiResults":{"hits":[
+                {"path":"auto/VehicleSkill/CG041_FlyCar/VehicleMultiMoveSkillHandle.md","path_hash":"0B6hPOK2"},
+                {"path":moved_path,"path_hash":"jOa_OQDa"},
+                {"path":moved_path,"path_hash":"jOa_OQDa"}
+            ]}}}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"api","path_hash":"jOa_OQDa"}),
+            json!({"code":0,"data":{
+                "title":"VehicleFlySkillHandle","path_hash":"jOa_OQDa","markdown":"# VehicleFlySkillHandle\n\nFlight skill documentation."
+            }}),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/user/docssvr/{endpoint}")))
+            .and(body_json(request))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    sync_api(
+        Arc::new(oasis_skill_plus::ApiHttpClient::new(server.uri())),
+        ApiSyncOptions {
+            root_dir: temp.path().to_path_buf(),
+            detail_concurrency: 2,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let document = fs::read_to_string(
+        temp.path()
+            .join("docs/api/auto/VehicleSkill/VehicleFlySkillHandle.md"),
+    )
+    .unwrap();
+    assert!(document.contains("Flight skill documentation."));
+    let symbols = fs::read_to_string(temp.path().join("docs/api/symbol-index.tsv")).unwrap();
+    assert!(symbols.contains("path_hash=jOa_OQDa"));
+}
+
+#[tokio::test]
 async fn http_clients_validate_envelopes_and_encode_parameters() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
