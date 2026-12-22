@@ -35,6 +35,8 @@ cargo run -- sync-all
 
 所有同步命令支持 `--root` 指定输出根目录；还可以使用 `--base-url`、`--wiki-base-url`、`--api-base-url` 指定服务地址，并通过 `--article-concurrency`、`--image-concurrency`、`--detail-concurrency` 调整并发数。
 
+单篇 Wiki 或 API 文档抓取失败时，同步会继续，结束后列出失败数量、文档路径和原因。已有本地旧版的文档会保留，首次抓取失败的文档不加入本地索引。最近一次失败清单保存在对应增量状态文件的 `failedDocuments` 字段中，下次同步成功后自动清除。单篇抓取失败不影响退出码；目录获取或本地写入失败仍会返回错误。
+
 Windows 下可以直接双击：
 
 - `双击运行同步Wiki.bat`

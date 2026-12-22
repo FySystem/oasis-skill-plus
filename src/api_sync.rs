@@ -7,7 +7,7 @@ use crate::{
     markdown::{relative_markdown_path, sanitize_path_segment},
 };
 use anyhow::{Context, Result};
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{fs, sync::Semaphore};
+use tokio::fs;
 
 pub const API_OUTPUT_ROOT: &str = "docs/api";
 pub const API_MANIFEST_PATH: &str = ".oasis-sync/api-manifest.json";
@@ -62,6 +62,12 @@ pub struct ApiManifest {
     pub families: HashMap<String, FamilySummary>,
     #[serde(default)]
     pub entities: Vec<ApiEntity>,
+    #[serde(
+        rename = "failedDocuments",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub failed_documents: Vec<String>,
 }
 
 fn api_schema_version() -> u32 {
@@ -75,6 +81,7 @@ impl Default for ApiManifest {
             last_synced_at: None,
             families: HashMap::new(),
             entities: Vec::new(),
+            failed_documents: Vec::new(),
         }
     }
 }
@@ -236,11 +243,25 @@ fn flatten_docs(
     }
 }
 
-fn build_tree_index(title: &str, index_path: &str, nodes: &[IndexNode]) -> String {
+fn build_tree_index(
+    title: &str,
+    index_path: &str,
+    nodes: &[IndexNode],
+    paths: &HashSet<&str>,
+) -> String {
     let mut lines = vec![format!("# {title}"), String::new()];
-    fn visit(lines: &mut Vec<String>, index_path: &str, nodes: &[IndexNode], depth: usize) {
+    fn visit(
+        lines: &mut Vec<String>,
+        index_path: &str,
+        nodes: &[IndexNode],
+        depth: usize,
+        paths: &HashSet<&str>,
+    ) {
         for node in nodes {
             if node.entity {
+                if !paths.contains(node.output_path.as_str()) {
+                    continue;
+                }
                 lines.push(format!(
                     "- [{}]({})",
                     node.label,
@@ -249,11 +270,11 @@ fn build_tree_index(title: &str, index_path: &str, nodes: &[IndexNode]) -> Strin
             } else {
                 lines.push(format!("{} {}", "#".repeat(depth.min(6)), node.label));
                 lines.push(String::new());
-                visit(lines, index_path, &node.children, depth + 1);
+                visit(lines, index_path, &node.children, depth + 1, paths);
             }
         }
     }
-    visit(&mut lines, index_path, nodes, 2);
+    visit(&mut lines, index_path, nodes, 2, paths);
     lines.push(String::new());
     lines.join("\n")
 }
@@ -320,6 +341,7 @@ impl ApiSyncOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApiSyncResult {
     pub total_entities: usize,
+    pub failed_documents: Vec<String>,
     pub created_count: usize,
     pub updated_count: usize,
     pub deleted_count: usize,
@@ -388,7 +410,11 @@ async fn remove_stale(root: &Path, relative: &str) -> Result<()> {
             target.display()
         );
     }
-    let _ = fs::remove_file(&target).await;
+    match fs::remove_file(&target).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     let stop = absolute_path(&root, API_OUTPUT_ROOT);
     let mut directory = target.parent().map(Path::to_path_buf);
     while let Some(current) = directory {
@@ -425,59 +451,56 @@ where
     let mut records = Vec::new();
     let mut nodes = Vec::new();
     flatten_docs(&catalog, &[], &mut records, &mut nodes);
-    let family_summaries = HashMap::from([(
-        "api".to_owned(),
-        FamilySummary {
-            count: records.len(),
-        },
-    )]);
-    let family_nodes = HashMap::from([("api".to_owned(), nodes)]);
     emit(&on_progress, "catalogs", 1, 1, true);
-    let mut records = records;
 
-    emit(&on_progress, "details", 0, records.len(), false);
-    if records.is_empty() {
-        emit(&on_progress, "details", 0, 0, true);
-    }
-    let semaphore = Arc::new(Semaphore::new(options.detail_concurrency.max(1)));
-    let mut details = FuturesUnordered::new();
-    for record in records.drain(..) {
-        let client = client.clone();
-        let semaphore = semaphore.clone();
-        details.push(async move {
-            let _permit = semaphore.acquire_owned().await?;
-            let detail = client
+    let previous_by_source: HashMap<&str, &ApiEntity> = previous
+        .entities
+        .iter()
+        .map(|entity| (entity.source_path.as_str(), entity))
+        .collect();
+    let total_details = records.len();
+    emit(&on_progress, "details", 0, total_details, total_details == 0);
+    let client = client.as_ref();
+    let mut details = stream::iter(records)
+        .map(|record| async move {
+            let result = client
                 .fetch_catalog_detail(&record.path_hash, &record.source_path)
-                .await?;
-            let body = detail
-                .get("markdown")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let mut record = record;
-            if let Some(path_hash) = detail.get("path_hash").and_then(Value::as_str) {
-                if !path_hash.is_empty() && path_hash != record.path_hash {
-                    record.path_hash = path_hash.to_owned();
-                }
-            }
-            record.description = detail
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(&record.name)
-                .to_owned();
-            record.content_hash = hash_content(&body);
-            Ok::<_, anyhow::Error>((record, body))
-        });
-    }
-
-    let total_details = details.len();
+                .await;
+            (record, result)
+        })
+        .buffer_unordered(options.detail_concurrency.max(1));
     let mut detail_done = 0;
     let mut rendered = Vec::with_capacity(total_details);
     let mut bodies = HashMap::new();
-    while let Some(result) = details.next().await {
-        let (record, body) = result?;
-        bodies.insert(record.output_path.clone(), body);
-        rendered.push(record);
+    let mut failed_documents = Vec::new();
+    while let Some((mut record, result)) = details.next().await {
+        match result {
+            Ok(mut detail) => {
+                if let Some(hash) = detail["path_hash"].as_str().filter(|s| !s.is_empty()) {
+                    if hash != record.path_hash {
+                        record.path_hash = hash.to_owned();
+                    }
+                }
+                record.description = detail["title"].as_str().unwrap_or(&record.name).to_owned();
+                let body = match detail.get_mut("markdown").map(Value::take) {
+                    Some(Value::String(body)) => body,
+                    _ => String::new(),
+                };
+                record.content_hash = hash_content(&body);
+                bodies.insert(record.output_path.clone(), body);
+                rendered.push(record);
+            }
+            Err(error) => {
+                let mut failure = format!("{}：{error:#}", record.source_path);
+                if let Some(&old) = previous_by_source.get(record.source_path.as_str()) {
+                    if fs::try_exists(absolute_path(&root, &old.output_path)).await? {
+                        rendered.push(old.clone());
+                        failure.push_str("（已保留本地旧版）");
+                    }
+                }
+                failed_documents.push(failure);
+            }
+        }
         detail_done += 1;
         emit(
             &on_progress,
@@ -488,6 +511,7 @@ where
         );
     }
     rendered.sort_by(|left, right| left.output_path.cmp(&right.output_path));
+    failed_documents.sort_unstable();
 
     let next = ApiManifest {
         schema_version: SCHEMA_VERSION,
@@ -498,8 +522,14 @@ where
                 .as_secs()
                 .to_string(),
         ),
-        families: family_summaries.clone(),
-        entities: rendered.clone(),
+        families: HashMap::from([(
+            "api".to_owned(),
+            FamilySummary {
+                count: rendered.len(),
+            },
+        )]),
+        entities: rendered,
+        failed_documents,
     };
     let diff = diff_api_manifest(&previous, &next);
     let next_paths: HashSet<&str> = next
@@ -514,7 +544,7 @@ where
         .map(|entity| entity.output_path.clone())
         .collect();
 
-    let finalize_total = rendered.len() + API_FAMILIES.len() + stale_paths.len() + 3;
+    let finalize_total = next.entities.len() + API_FAMILIES.len() + stale_paths.len() + 3;
     let mut finalize_done = 0usize;
     emit(&on_progress, "finalize", 0, finalize_total, false);
     let mut tick_finalize = |callback: &Option<Arc<dyn Fn(ApiProgress) + Send + Sync>>| {
@@ -528,42 +558,18 @@ where
         );
     };
 
-    let previous_by_source: HashMap<&str, &ApiEntity> = previous
-        .entities
-        .iter()
-        .map(|entity| (entity.source_path.as_str(), entity))
-        .collect();
-    // 每个输出只探测一次；warm 同步同时复用结果判断恢复和写入，避免重复 metadata 调用。
-    let mut missing_outputs = HashSet::new();
     let mut restored_count = 0usize;
-    for entity in &rendered {
-        let present = fs::metadata(absolute_path(&root, &entity.output_path))
-            .await
-            .is_ok();
-        if !present {
-            missing_outputs.insert(entity.output_path.clone());
-        }
-        if previous_by_source
-            .get(entity.source_path.as_str())
-            .map(|old| equivalent(old, entity))
-            .unwrap_or(false)
-            && !present
-        {
-            restored_count += 1;
-        }
-    }
-    for entity in &rendered {
-        let output = absolute_path(&root, &entity.output_path);
-        let old = previous_by_source.get(entity.source_path.as_str());
-        let missing = missing_outputs.contains(&entity.output_path);
-        if old.is_none() || !equivalent(old.unwrap(), entity) || missing {
-            write_if_changed(
-                &output,
-                bodies
-                    .get(&entity.output_path)
-                    .context("missing rendered body")?,
-            )
-            .await?;
+    for entity in &next.entities {
+        // 失败时沿用旧记录，不重写原文件。
+        if let Some(body) = bodies.get(&entity.output_path) {
+            let output = absolute_path(&root, &entity.output_path);
+            let unchanged = previous_by_source
+                .get(entity.source_path.as_str())
+                .is_some_and(|old| equivalent(old, entity));
+            if !unchanged || !fs::try_exists(&output).await? {
+                write_if_changed(&output, body).await?;
+                restored_count += usize::from(unchanged);
+            }
         }
         tick_finalize(&on_progress);
     }
@@ -577,20 +583,21 @@ where
         let body = build_tree_index(
             &format!("{family} API 索引"),
             &index_path,
-            family_nodes.get(family).map(Vec::as_slice).unwrap_or(&[]),
+            &nodes,
+            &next_paths,
         );
         write_if_changed(&absolute_path(&root, &index_path), &body).await?;
         tick_finalize(&on_progress);
     }
     write_if_changed(
         &absolute_path(&root, &format!("{API_OUTPUT_ROOT}/000_索引.md")),
-        &build_root_index(&family_summaries),
+        &build_root_index(&next.families),
     )
     .await?;
     tick_finalize(&on_progress);
     write_if_changed(
         &absolute_path(&root, API_SYMBOL_INDEX_PATH),
-        &symbol_index(&rendered),
+        &symbol_index(&next.entities),
     )
     .await?;
     tick_finalize(&on_progress);
@@ -600,6 +607,7 @@ where
     let duration_ms = started.elapsed().unwrap_or_default().as_millis();
     Ok(ApiSyncResult {
         total_entities: next.entities.len(),
+        failed_documents: next.failed_documents,
         created_count: diff.created.len() + restored_count,
         updated_count: diff.updated.len(),
         deleted_count: diff.deleted.len(),

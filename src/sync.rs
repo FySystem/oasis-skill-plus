@@ -1,5 +1,5 @@
 use crate::{
-    api::{is_missing_document, Article, WikiClient},
+    api::{Article, WikiClient},
     manifest::{
         diff_manifest, hash_content, load_manifest, save_manifest, ArticleRecord, Manifest,
     },
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{stream, stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -52,6 +52,7 @@ pub struct ProgressEvent {
 #[derive(Debug, Clone, Default)]
 pub struct SyncResult {
     pub total_articles: usize,
+    pub failed_documents: Vec<String>,
     pub created_count: usize,
     pub updated_count: usize,
     pub deleted_count: usize,
@@ -222,35 +223,42 @@ where
     let nodes = parse_tree(&category.tree);
     let mut leaves = Vec::new();
     flatten(&nodes, &[], &mut leaves);
-    let sem = Arc::new(Semaphore::new(options.article_concurrency.max(1)));
-    let mut tasks = FuturesUnordered::new();
-    for (id, _title, tree) in leaves {
-        let c = client.clone();
-        let s = sem.clone();
-        tasks.push(async move {
-            let _permit = s.acquire_owned().await?;
-            match c.fetch_article(&id).await {
-                Ok(article) => {
-                    let normalized_body = normalize_markdown(&article.body);
-                    Ok::<_, anyhow::Error>(Some(PreparedArticle {
-                        article,
-                        tree_path: tree,
-                        output_path: String::new(),
-                        linked_body: normalized_body,
-                        image_urls: Vec::new(),
-                    }))
-                }
-                Err(error) if is_missing_document(&error) => Ok(None),
-                Err(error) => Err(error),
-            }
-        });
-    }
+    let previous_by_id: HashMap<&str, &ArticleRecord> = previous
+        .articles
+        .iter()
+        .map(|article| (article.id.as_str(), article))
+        .collect();
+    let total = leaves.len();
+    let wiki = client.as_ref();
+    let mut tasks = stream::iter(leaves)
+        .map(|(id, title, tree)| async move {
+            let result = wiki.fetch_article(&id).await;
+            (id, title, tree, result)
+        })
+        .buffer_unordered(options.article_concurrency.max(1));
     let mut prepared = Vec::new();
-    let total = tasks.len();
+    let mut records = Vec::with_capacity(total);
+    let mut failed_documents = Vec::new();
     let mut current = 0;
-    while let Some(result) = tasks.next().await {
-        if let Some(article) = result? {
-            prepared.push(article);
+    while let Some((id, title, tree, result)) = tasks.next().await {
+        match result {
+            Ok(article) => prepared.push(PreparedArticle {
+                linked_body: normalize_markdown(&article.body),
+                article,
+                tree_path: tree,
+                output_path: String::new(),
+                image_urls: Vec::new(),
+            }),
+            Err(error) => {
+                let mut failure = format!("{}：{error:#}", article_path(&id, &title, &tree));
+                if let Some(&old) = previous_by_id.get(id.as_str()) {
+                    if fs::try_exists(abs(root, &old.output_path)).await? {
+                        records.push(old.clone());
+                        failure.push_str("（已保留本地旧版）");
+                    }
+                }
+                failed_documents.push(failure);
+            }
         }
         current += 1;
         emit(
@@ -262,8 +270,12 @@ where
             current == total,
         );
     }
-    // 使用文章接口返回的标题生成路径；分类标题可能过期，只作为远端标题缺失时的依据。
-    let mut article_paths = HashMap::new();
+    failed_documents.sort_unstable();
+    // 新文章使用接口返回的标题生成路径，保留的旧文章沿用原路径。
+    let mut article_paths: HashMap<_, _> = records
+        .iter()
+        .map(|r| (r.id.clone(), r.output_path.clone()))
+        .collect();
     for p in &prepared {
         article_paths.insert(
             p.article.id.clone(),
@@ -275,11 +287,6 @@ where
         p.linked_body = rewrite_official_wiki_links(&p.linked_body, &p.output_path, &article_paths);
         p.image_urls = collect_image_urls(&p.linked_body);
     }
-    prepared.sort_by(|a, b| a.output_path.cmp(&b.output_path));
-    let title_by_id: HashMap<_, _> = prepared
-        .iter()
-        .map(|p| (p.article.id.clone(), p.article.title.clone()))
-        .collect();
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for p in &prepared {
@@ -319,7 +326,7 @@ where
     fs::create_dir_all(&staging).await?;
     let image_sem = Arc::new(Semaphore::new(options.image_concurrency.max(1)));
     let mut dl_tasks = FuturesUnordered::new();
-    let prev_images = previous.images.clone();
+    let prev_images = &previous.images;
     for url in unique.clone() {
         let c = client.clone();
         let s = image_sem.clone();
@@ -396,13 +403,14 @@ where
         return Err(error);
     }
     let _ = fs::remove_dir_all(&staging).await;
-    let mut records = Vec::new();
-    // 预先建立文章索引，避免 warm 同步对每篇文章执行线性查找。
-    let previous_by_id: HashMap<&str, &ArticleRecord> = previous
-        .articles
-        .iter()
-        .map(|article| (article.id.as_str(), article))
-        .collect();
+    // 保留旧文章引用的本地图片，避免增量清理误删。
+    for record in &records {
+        for url in &record.image_urls {
+            if let Some(path) = prev_images.get(url) {
+                image_map.entry(url.clone()).or_insert_with(|| path.clone());
+            }
+        }
+    }
     let mut missing_outputs = HashSet::new();
     for article in &prepared {
         if fs::metadata(abs(root, &article.output_path)).await.is_err() {
@@ -449,18 +457,24 @@ where
             write_if_changed(&abs(root, &p.output_path), &document).await?;
         }
     }
+    records.sort_by(|a, b| a.output_path.cmp(&b.output_path));
+    let title_by_id: HashMap<_, _> = records
+        .iter()
+        .map(|r| (r.id.clone(), r.title.clone()))
+        .collect();
     let next = Manifest {
         last_synced_at: Some(chrono_now()),
         remote_tree: crate::manifest::RemoteTree {
             version: Some(category.version),
             update_time: Some(category.update_time),
         },
-        articles: records.clone(),
-        images: image_map.clone(),
+        articles: records,
+        images: image_map,
+        failed_documents,
         ..Default::default()
     };
     let diff = diff_manifest(&previous, &next);
-    let next_paths: HashSet<_> = records.iter().map(|r| r.output_path.clone()).collect();
+    let next_paths: HashSet<_> = next.articles.iter().map(|r| &r.output_path).collect();
     for old in &previous.articles {
         if !next_paths.contains(&old.output_path) {
             let old_path = abs(root, &old.output_path);
@@ -468,7 +482,7 @@ where
             let _ = prune_empty_directories(old_path.parent(), &abs(root, OUTPUT_ROOT)).await;
         }
     }
-    let next_images: HashSet<_> = image_map.values().collect();
+    let next_images: HashSet<_> = next.images.values().collect();
     for old_path in previous.images.values() {
         if !next_images.contains(old_path) {
             let image_path = abs(root, old_path);
@@ -481,12 +495,13 @@ where
         &build_index(&nodes, &article_paths, &title_by_id),
     )
     .await?;
-    write_if_changed(&abs(root, ARTICLE_INDEX_PATH), &build_tsv(&records)).await?;
+    write_if_changed(&abs(root, ARTICLE_INDEX_PATH), &build_tsv(&next.articles)).await?;
     save_manifest(&manifest_file, &next).await?;
     emit(&on_progress, "finalize", "完成", 1, 1, true);
     let duration = started.elapsed().map(|d| d.as_millis()).unwrap_or_default();
     Ok(SyncResult {
-        total_articles: records.len(),
+        total_articles: next.articles.len(),
+        failed_documents: next.failed_documents,
         created_count: diff.created.len(),
         updated_count: diff.updated.len(),
         deleted_count: diff.deleted.len(),

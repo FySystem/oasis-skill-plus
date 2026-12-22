@@ -45,6 +45,12 @@ pub struct Manifest {
     pub articles: Vec<ArticleRecord>,
     #[serde(default)]
     pub images: HashMap<String, String>,
+    #[serde(
+        rename = "failedDocuments",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub failed_documents: Vec<String>,
 }
 fn default_schema() -> u32 {
     SCHEMA_VERSION
@@ -57,6 +63,7 @@ impl Default for Manifest {
             remote_tree: RemoteTree::default(),
             articles: vec![],
             images: HashMap::new(),
+            failed_documents: Vec::new(),
         }
     }
 }

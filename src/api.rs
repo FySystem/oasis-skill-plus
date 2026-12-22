@@ -130,7 +130,7 @@ pub struct MissingDocument;
 
 impl std::fmt::Display for MissingDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("official document is listed but unavailable")
+        f.write_str("官方目录中有此条目，但正文不可用（170004）")
     }
 }
 

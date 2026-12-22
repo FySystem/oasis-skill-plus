@@ -298,6 +298,124 @@ async fn api_sync_recovers_moved_document_by_exact_filename() {
 }
 
 #[tokio::test]
+async fn sync_all_reports_failed_documents_and_publishes_later_successes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let api = ApiSyncOptions::in_dir(root);
+    let wiki = SyncOptions::in_dir(root);
+    sync_api(Arc::new(ApiFixture), api.clone(), None).await.unwrap();
+    sync_wiki(Arc::new(WikiFixture), wiki.clone(), None).await.unwrap();
+
+    let server = MockServer::start().await;
+    for (endpoint, request, response) in [
+        (
+            "GetTree",
+            json!({"category":"api"}),
+            json!({"code":0,"data":{"items":[
+                {"type":"file","title":"UGCZoneListService","path_hash":"zone","path":"auto/Zone/UGCZoneListService.md"},
+                {"type":"file","title":"Pawn","path_hash":"pawn","path":"api/auto/Pawn.md"},
+                {"type":"file","title":"New","path_hash":"new","path":"api/auto/New.md"}
+            ]}}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"api","path_hash":"zone"}),
+            json!({"code":170004,"msg":"content not found"}),
+        ),
+        (
+            "Search",
+            json!({"repos":["api"],"query":"UGCZoneListService","page":1,"pageSize":20}),
+            json!({"code":0,"data":{"apiResults":{"hits":[]}}}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"api","path_hash":"pawn"}),
+            json!({"code":500,"msg":"API detail unavailable"}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"api","path_hash":"new"}),
+            json!({"code":0,"data":{"title":"New","markdown":"# New API"}}),
+        ),
+        (
+            "GetTree",
+            json!({"category":"wiki"}),
+            json!({"code":0,"data":{"items":[
+                {"type":"file","title":"Hello","path_hash":"42"},
+                {"type":"file","title":"Next","path_hash":"43"}
+            ]}}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"wiki","path_hash":"42"}),
+            json!({"code":500,"msg":"Wiki article unavailable"}),
+        ),
+        (
+            "GetDocument",
+            json!({"category":"wiki","path_hash":"43"}),
+            json!({"code":0,"data":{"title":"Next","markdown":"# Next article"}}),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/user/docssvr/{endpoint}")))
+            .and(body_json(request))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_oasis-skill-plus"))
+        .arg("sync-all")
+        .arg("--root")
+        .arg(root)
+        .arg("--api-base-url")
+        .arg(server.uri())
+        .arg("--wiki-base-url")
+        .arg(server.uri())
+        .args(["--detail-concurrency", "1", "--article-concurrency", "1"])
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    println!("{stdout}");
+    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("3/3 (100%)"));
+    assert!(stdout.contains("API 抓取失败的文档：2 篇"));
+    assert!(stdout.contains("Wiki 抓取失败的文档：1 篇"));
+    assert!(stdout.contains("170004"));
+    assert!(stdout.contains("Wiki article unavailable"));
+    assert!(stdout.contains("API detail unavailable"));
+
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(read("docs/api/auto/New.md"), "# New API");
+    assert!(read("docs/api/auto/Pawn.md").contains("API 文档正文"));
+    assert!(read("docs/wiki/Getting Started/42_Hello.md").contains("# Hello"));
+    assert!(read("docs/wiki/43_Next.md").contains("# Next article"));
+    for file in ["docs/api/api/000_索引.md", "docs/api/symbol-index.tsv"] {
+        let text = read(file);
+        assert!(text.contains("Pawn") && text.contains("New"));
+        assert!(!text.contains("UGCZoneListService"));
+    }
+    let api_state = || serde_json::from_str::<ApiManifest>(&read(".oasis-sync/api-manifest.json")).unwrap();
+    let wiki_state = || serde_json::from_str::<Manifest>(&read(".oasis-sync/manifest.json")).unwrap();
+    let saved = api_state();
+    assert_eq!(saved.families["api"].count, 2);
+    assert_eq!(saved.failed_documents.len(), 2);
+    assert!(saved.failed_documents.iter().any(|s| s.contains("UGCZoneListService.md")));
+    assert!(saved.failed_documents.iter().all(|s| stdout.contains(s)));
+    let saved = wiki_state();
+    assert_eq!(saved.failed_documents.len(), 1);
+    assert!(saved.failed_documents[0].contains("42_Hello.md"));
+    assert!(stdout.contains(&saved.failed_documents[0]));
+
+    sync_api(Arc::new(ApiFixture), api, None).await.unwrap();
+    sync_wiki(Arc::new(WikiFixture), wiki, None).await.unwrap();
+    assert!(api_state().failed_documents.is_empty());
+    assert!(wiki_state().failed_documents.is_empty());
+}
+
+#[tokio::test]
 async fn http_clients_validate_envelopes_and_encode_parameters() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

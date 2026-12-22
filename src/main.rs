@@ -124,6 +124,15 @@ fn format_duration(duration_ms: u128) -> String {
     parts.join(" ")
 }
 
+fn print_failures(scope: &str, failures: &[String]) {
+    if !failures.is_empty() {
+        println!("[警告] {scope} 抓取失败的文档：{} 篇", failures.len());
+        for failure in failures {
+            println!("  - {failure}");
+        }
+    }
+}
+
 fn print_wiki_summary(result: &SyncResult) {
     println!("Wiki 同步完成。");
     println!(
@@ -135,6 +144,7 @@ fn print_wiki_summary(result: &SyncResult) {
         format_duration(result.duration_ms)
     );
     println!("  下载图片：{}", result.images_downloaded);
+    print_failures("Wiki", &result.failed_documents);
 }
 
 fn print_api_summary(result: &ApiSyncResult) {
@@ -147,6 +157,7 @@ fn print_api_summary(result: &ApiSyncResult) {
         result.deleted_count,
         format_duration(result.duration_ms)
     );
+    print_failures("API", &result.failed_documents);
 }
 
 fn validate_query_directories(
@@ -246,7 +257,7 @@ async fn run_command(command: Command) -> Result<()> {
                 return Err(anyhow!(errors.join("；")));
             }
             println!(
-                "全部同步完成。 总耗时：{}",
+                "同步结束。 总耗时：{}",
                 format_duration(started.elapsed().as_millis())
             );
         }
